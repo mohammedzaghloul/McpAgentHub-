@@ -102,7 +102,9 @@ function installGlobal() {
     ["start.bat", "start.bat"],
     ["install.bat", "install.bat"],
     ["watcher.config.example.json", "watcher.config.example.json"],
-    ["instructions/queue.instructions.md", "instructions/queue.instructions.md"]
+    ["instructions/queue.instructions.md", "instructions/queue.instructions.md"],
+    ["PICK-A-TASK.md", "PICK-A-TASK.md"],
+    ["AGENTS.md", "AGENTS.md"]
   ];
   for (const [from, to] of copies) copyFile(path.join(HERE, from), path.join(home, to));
 

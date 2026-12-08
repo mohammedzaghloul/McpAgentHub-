@@ -17,7 +17,8 @@ export const RUNNERS = {
     label: "OpenCode",
     bin: "opencode",
     command: "opencode",
-    // --auto: nobody is watching the run, so it has to approve its own file edits.
+    // The permission flag moved between releases, so the real one is read from the
+    // installed CLI's own help at startup (opencodeRunFlags) instead of being assumed.
     args: ["run", "--auto", "{prompt}"]
   },
   claude: {
@@ -61,6 +62,81 @@ export function which(command) {
 
 export function commandInstalled(command) {
   return Boolean(which(command));
+}
+
+/**
+ * Spawn through the platform's own shell rules, so an npm-installed `opencode.cmd`
+ * shim runs exactly like it does when a person types the command. A .cmd/.bat file
+ * is not a real executable on Windows: CreateProcess refuses it, and only cmd.exe
+ * can start it. Everything here goes through the same path so a probe and a real
+ * run can never disagree.
+ */
+function quoteWinArg(arg) {
+  const s = String(arg);
+  if (!s || /[\s"&|<>^()%!]/.test(s)) {
+    return '"' + s.replace(/(\\*)"/g, "$1$1\\\"").replace(/(\\+)$/, "$1$1") + '"';
+  }
+  return s;
+}
+
+export function spawnTool(command, args, opts) {
+  if (process.platform !== "win32") return spawn(command, args, opts);
+  const resolved = which(command) || command;
+  if (/\.exe$/i.test(resolved)) return spawn(resolved, args, opts);
+  const cmdLine = '"' + [resolved, ...args].map(quoteWinArg).join(" ") + '"';
+  return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdLine], {
+    ...opts,
+    windowsVerbatimArguments: true
+  });
+}
+
+export function probeTool(command, args, options = {}) {
+  const opts = { encoding: "utf8", timeout: options.timeout || 20000, windowsHide: true, cwd: options.cwd };
+  if (process.platform !== "win32") return spawnSync(command, args, opts);
+  const resolved = which(command) || command;
+  if (/\.exe$/i.test(resolved)) return spawnSync(resolved, args, opts);
+  const cmdLine = '"' + [resolved, ...args].map(quoteWinArg).join(" ") + '"';
+  return spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdLine], {
+    ...opts,
+    windowsVerbatimArguments: true
+  });
+}
+
+let opencodeFlagsCache = null;
+
+/**
+ * What the installed OpenCode actually accepts for `run`, read from its own help.
+ * A release without --auto would otherwise reject every run in under a second and
+ * park every task, which looks exactly like "the watcher never starts anything".
+ */
+export function opencodeRunFlags(forceRefresh = false) {
+  if (opencodeFlagsCache && !forceRefresh) return opencodeFlagsCache;
+  const bin = which("opencode");
+  if (!bin) {
+    opencodeFlagsCache = { found: false, permissionFlag: null, args: ["run", "{prompt}"], help: "opencode is not on PATH" };
+    return opencodeFlagsCache;
+  }
+  const probe = probeTool("opencode", ["run", "--help"], { timeout: 30000 });
+  const text = String(probe.stdout || "") + "\n" + String(probe.stderr || "");
+  const candidates = ["--auto", "--dangerously-skip-permissions", "--yolo"];
+  const permissionFlag = candidates.find((flag) => text.includes(flag)) || null;
+  const args = permissionFlag ? ["run", permissionFlag, "{prompt}"] : ["run", "{prompt}"];
+  opencodeFlagsCache = {
+    found: true,
+    bin,
+    helpOk: probe.status === 0,
+    permissionFlag,
+    args,
+    help: text.trim().slice(0, 4000)
+  };
+  return opencodeFlagsCache;
+}
+
+/** The argument template to write into the config and to spawn with. */
+export function runnerArgs(toolId) {
+  if (toolId === "opencode") return opencodeRunFlags().args.slice();
+  const tool = RUNNERS[toolId];
+  return tool ? tool.args.slice() : null;
 }
 
 function vscodeUserDirs() {
@@ -352,7 +428,7 @@ export function repairConfig(file, options = {}) {
     if (entry && entry.command && commandInstalled(entry.command)) {
       // Same tool, but its flags moved on (an older opencode call has no --auto, so it
       // stops to ask for permission in a run nobody answers). Preserve any chosen model.
-      if (known && known !== "custom" && JSON.stringify(entry.args || []) !== JSON.stringify(RUNNERS[known].args)) {
+      if (known && known !== "custom" && JSON.stringify(entry.args || []) !== JSON.stringify(runnerArgs(known))) {
         cfg[role] = entryFor(known, entry.model);
         changes.push(role + ": args updated for " + known);
       }
@@ -375,7 +451,7 @@ export function repairConfig(file, options = {}) {
 export function entryFor(toolId, model) {
   const tool = RUNNERS[toolId];
   if (!tool) return null;
-  const out = { command: tool.command, args: tool.args.slice() };
+  const out = { command: tool.command, args: runnerArgs(toolId) || tool.args.slice() };
   if (model) out.model = String(model);
   return out;
 }

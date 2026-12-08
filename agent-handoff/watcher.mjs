@@ -22,7 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { RUNNERS, antigravityApiAvailable, buildRunnerArgs, canWatcherRunAssignee, entryFor, pickFreeOpencodeModel, repairConfig, toolOfEntry, vscodeExe, which } from "./tools.mjs";
+import { RUNNERS, antigravityApiAvailable, buildRunnerArgs, canWatcherRunAssignee, entryFor, opencodeRunFlags, pickFreeOpencodeModel, probeTool, repairConfig, runnerArgs, toolOfEntry, vscodeExe, which } from "./tools.mjs";
 
 const ARGS = process.argv.slice(2);
 const ONCE = ARGS.includes("--once");
@@ -54,8 +54,23 @@ const CONFIG_CANDIDATES = [
   process.env.AGENT_QUEUE_WATCHER_CONFIG ? path.resolve(process.env.AGENT_QUEUE_WATCHER_CONFIG) : null
 ].filter(Boolean);
 
+// One-line diagnosis: what this machine can actually run, before a single task moves.
+if (ARGS.includes("--check")) {
+  runCheck();
+  process.exit(0);
+}
+if (ARGS.includes("--unpark")) {
+  unpark();
+  process.exit(0);
+}
+
 function stamp() { return new Date().toISOString().slice(11, 19); }
 function log(msg) { console.log("[" + stamp() + "] " + msg); }
+function leaseHeld(iso) {
+  if (!iso) return false;
+  const at = Date.parse(iso);
+  return Number.isFinite(at) && at > Date.now();
+}
 
 function readConfig() {
   const configFile = CONFIG_CANDIDATES.find((f) => fs.existsSync(f));
@@ -286,7 +301,10 @@ function runAgent(kind, entry, prompt, cfg, taskId) {
     fs.writeFileSync(briefing, prompt);
     const rel = path.relative(REPO, briefing).split(path.sep).join("/");
     const message = "Read the briefing in " + rel + " and follow it exactly. Do not ask questions.";
-    const args = buildRunnerArgs(entry, message);
+    const args = buildRunnerArgs(
+      toolOfEntry(entry) === "opencode" ? { ...entry, args: runnerArgs("opencode") || entry.args } : entry,
+      message
+    );
     const logFile = path.join(RUN_DIR, kind + "-" + stamp + ".log");
     const out = fs.createWriteStream(logFile);
     out.write("briefing: " + briefing + "\ncommand: " + entry.command + " " + args.join(" ") +
@@ -628,6 +646,10 @@ async function runKind(kind, cfg, task, buildPrompt, triedModels = [], overrideT
   if (result.timedOut) log("  killed after " + cfg.timeoutSec + "s; status " + before + " -> " + status);
   else log("  exit " + result.code + "; status " + before + " -> " + status);
   log("  log: " + path.relative(REPO, result.logFile));
+  if (result.code !== 0 && !result.timedOut && !result.cancelled) {
+    const tail = readLogTail(result.logFile, 4000).trim().split(/\r?\n/).filter(Boolean).slice(-6);
+    if (tail.length) log("  said: " + tail.join(" | ").slice(0, 700));
+  }
   if (kind === "review" && status === "in_review") log("  no verdict recorded; retrying until maxAttempts");
   if (kind === "coder" && status === "changes_requested") log("  no handoff recorded; retrying until maxAttempts");
 }
@@ -689,6 +711,7 @@ async function cycle(cfg) {
 
   const review = tasks.find((t) =>
     t.status === "in_review" &&
+    !leaseHeld(t.review_lease_expires_at) &&
     !state.stopped[t.id] &&
     (state.attempts[reviewKey(t)] || 0) < cfg.maxAttempts &&
     cooled("review:" + reviewKey(t)));
@@ -714,7 +737,10 @@ async function cycle(cfg) {
     cooled("coder:" + coderKey(t)));
   if (fresh) {
     const resolved = resolveCoderTarget(cfg, fresh);
-    if (!resolved) return;
+    if (!resolved) {
+      log("  skipping " + fresh.id + ": its agent (" + (fresh.assigned_agent || "auto") + ") is not runnable here");
+      return;
+    }
     if (resolved.mode === "copilot") {
       await runKind("coder", cfg, fresh, coderBuildPrompt);
       return;
@@ -762,6 +788,110 @@ if (repaired.changes.length) {
   log("config fixed: " + repaired.changes.join("; "));
   Object.assign(cfg, readConfig());
 }
+/* ------------------------------------------------------------------ checks */
+
+function runCheck() {
+  const say = (line) => console.log(line);
+  const good = [];
+  const bad = [];
+  const where = resolveQueuePaths();
+  say("node " + process.version + " on " + process.platform + " (" + process.arch + ")");
+  say("repo    " + REPO);
+  say("queue   " + where.queueFile + (where.note || "") + (fs.existsSync(where.queueFile) ? "" : "  (not created yet)"));
+  const config = readConfig();
+  say("config  " + (config ? config.configFile : "MISSING"));
+  if (!config) bad.push("no watcher.config.json was found: run setup.mjs once, or copy watcher.config.example.json");
+
+  for (const role of ["coder", "review"]) {
+    const entry = config && config[role];
+    if (!entry) {
+      say(role + "    not configured");
+      continue;
+    }
+    const resolved = which(entry.command);
+    const kind = toolOfEntry(entry);
+    say(role + "    " + entry.command + (entry.model ? "  (model " + entry.model + ")" : ""));
+    say("        resolves to " + (resolved || "NOT FOUND on PATH"));
+    if (!resolved) {
+      bad.push(role + " runs " + entry.command + ", which is not on PATH");
+    } else {
+      good.push(role + " -> " + path.basename(resolved));
+      say("        starts via  " + (process.platform === "win32"
+        ? (/\.exe$/i.test(resolved) ? resolved + " (direct)" : "cmd.exe /c " + resolved + " (shim)")
+        : entry.command));
+    }
+    if (kind === "opencode") {
+      const flags = opencodeRunFlags(true);
+      say("        opencode run --help: " + (flags.helpOk ? "ok" : "FAILED"));
+      say("        permission flag:    " + (flags.permissionFlag || "none advertised"));
+      say("        will run as:        opencode " + flags.args.join(" ").replace("{prompt}", "<briefing>"));
+      if (!flags.helpOk) bad.push("opencode run --help failed: " + String(flags.help || "").split("\n").slice(0, 3).join(" / "));
+    }
+  }
+
+  if (which("opencode")) {
+    const v = probeTool("opencode", ["--version"], { timeout: 20000 });
+    const line = (String(v.stdout || "") + " " + String(v.stderr || "")).trim().split(/\r?\n/)[0];
+    say("opencode --version  " + (line || "(no output, exit " + v.status + ")"));
+  }
+
+  let tasks = [];
+  try { tasks = JSON.parse(fs.readFileSync(where.queueFile, "utf8")).tasks || []; } catch { /* no queue yet */ }
+  const byStatus = {};
+  for (const t of tasks) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
+  say("tasks   " + (tasks.length ? Object.entries(byStatus).map(([k, n]) => k + ":" + n).join("  ") : "none yet"));
+  let parked = {};
+  try { parked = JSON.parse(fs.readFileSync(where.stateFile, "utf8")).stopped || {}; } catch { /* no state yet */ }
+  const parkedIds = Object.keys(parked);
+  if (parkedIds.length) {
+    say("parked  " + parkedIds.join(", "));
+    bad.push(parkedIds.length + " parked task(s) will not move again until you run: node watcher.mjs --unpark");
+  }
+
+  say("");
+  if (bad.length) {
+    say("PROBLEM");
+    for (const line of bad) say("  - " + line);
+  } else {
+    say("OK: the watcher can run " + (good.join(", ") || "nothing configured"));
+  }
+}
+
+function unpark() {
+  const where = resolveQueuePaths();
+  let raw = {};
+  try { raw = JSON.parse(fs.readFileSync(where.stateFile, "utf8")); } catch { /* no state yet */ }
+  const ids = Object.keys(raw.stopped || {});
+  const attempts = Object.keys(raw.attempts || {}).length;
+  raw.stopped = {};
+  raw.attempts = {};
+  raw.dispatched = {};
+  fs.mkdirSync(path.dirname(where.stateFile), { recursive: true });
+  fs.writeFileSync(where.stateFile, JSON.stringify(raw, null, 2) + "\n");
+  console.log("queue: " + where.queueFile + (where.note || ""));
+  console.log("unparked: " + (ids.length ? ids.join(", ") : "nothing") + " (cleared " + attempts + " attempt counter(s))");
+  console.log("the next cycle retries every task that is still open or in review");
+}
+
+/*
+ * Running --check from the install folder (C:\agent-queue) has no project around it, so
+ * the queue would look empty. project.txt, written when the dashboard starts, names the
+ * project the watcher actually watches.
+ */
+function resolveQueuePaths() {
+  if (process.env.AGENT_QUEUE_DIR) return { queueFile: QUEUE_FILE, stateFile: STATE_FILE, note: "  (AGENT_QUEUE_DIR)" };
+  let project = null;
+  try { project = fs.readFileSync(path.join(HERE, "project.txt"), "utf8").trim() || null; } catch { /* no project.txt */ }
+  if (project) {
+    const dir = path.join(project, ".agent-queue");
+    const q = path.join(dir, "queue.json");
+    if (fs.existsSync(q) || !fs.existsSync(QUEUE_FILE)) {
+      return { queueFile: q, stateFile: path.join(dir, "watcher-state.json"), note: "  (project from project.txt)" };
+    }
+  }
+  return { queueFile: QUEUE_FILE, stateFile: STATE_FILE, note: "" };
+}
+
 const LOCK_FILE = path.join(QUEUE_DIR, "watcher.lock");
 function acquireLock() {
   try {

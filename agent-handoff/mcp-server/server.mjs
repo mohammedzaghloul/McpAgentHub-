@@ -17,7 +17,11 @@ const DEFAULT_PROTOCOL = "2025-06-18";
 
 const INSTRUCTIONS = [
   "Shared task queue for coding agents working in this repository.",
-  "Coder: task_create (or task_claim an existing open task), do the work, then task_submit_for_review with a summary, the files you changed, and exactly what the reviewer must check.",
+  "Start with task_next: it hands you the next task for your role and takes the lease in one call, so you never have to list and claim separately.",
+  "Coder: task_next {role:'coder'} -> do the work -> task_submit_for_review with a summary, the files you changed, and exactly what the reviewer must check.",
+  "Reviewer: task_next {role:'reviewer'} -> read the handoff -> task_review with a verdict.",
+  "Deploy: task_next {role:'deploy'} -> commit and ship exactly what was approved -> task_deploy with the commit, branch, pushed and deployed flags.",
+  "If task_next returns no task, say the queue is empty and stop. Do not invent work.",
   "A claim is a lease: call task_heartbeat every few minutes while you work. If the lease runs out with no heartbeat the task returns to the queue by itself and another agent can take it.",
   "Reviewer: task_list {status:'in_review'}, task_get the task, then task_review with verdict 'approved' or 'changes_requested'. Every finding names file, line, problem, impact and suggested fix.",
   "Never approve without calling task_review. Always pass your role name (coder / reviewer) as the actor field."
@@ -194,7 +198,8 @@ const TOOLS = [
         assign_to: { type: "string", description: "Optional assigned tool/agent: opencode, freebuff, antigravity, codex, copilot, devin" },
         fallback_to: { type: "string", description: "Optional fallback agent if primary hits limit, e.g. opencode" },
         auto_fallback: { type: "boolean", description: "If true, watcher runs fallback_to automatically when primary cannot execute unattended" },
-        role_tag: { type: "string", description: "Optional specialty label, e.g. Frontend, Design & Planning, Code, Testing" }
+        role_tag: { type: "string", description: "Optional specialty label, e.g. Frontend, Design & Planning, Code, Testing" },
+        role: { type: "string", description: "Which role owns it first: worker (default, builds), verifier (checks it), deploy (git + deploy)" }
       },
       required: ["title"]
     }
@@ -217,8 +222,21 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }
   },
   {
+    name: "task_next",
+    description: "Pull the next task for your role and lease it in one call. The open tool (VS Code Copilot, OpenCode, Freebuff, Codex) calls this first, does the work, then hands it off. Returns {task: null} when nothing is waiting.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        role: { type: "string", description: "coder (default) takes the next open task; reviewer takes the next task waiting in review" },
+        agent: { type: "string", description: "Your name, e.g. opencode, copilot, freebuff, codex, claude. Defaults to the role." },
+        tool: { type: "string", description: "Optional: prefer tasks assigned to this tool and skip tasks assigned to a different one" },
+        lease_minutes: { type: "number", description: "Optional lease length, default 20 minutes" }
+      }
+    }
+  },
+  {
     name: "task_claim",
-    description: "Take an open task and mark it in_progress so another agent does not start it too.",
+    description: "Take one specific open task by id and mark it in_progress. Prefer task_next when you just want the next task.",
     inputSchema: {
       type: "object",
       properties: { id: { type: "string" }, agent: { type: "string", description: "Who takes it, e.g. coder" } },
@@ -296,6 +314,25 @@ const TOOLS = [
     }
   },
   {
+    name: "task_deploy",
+    description: "The deploy role reports the git and deploy step for an approved task: what was committed, pushed and deployed. Moves the task to closed and ends the chain.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        agent: { type: "string", description: "Who deployed, e.g. deploy / codex" },
+        summary: { type: "string", description: "What you did: commit, push, deploy target" },
+        commit: { type: "string", description: "Commit sha, if you made one" },
+        branch: { type: "string", description: "Branch pushed to" },
+        pushed: { type: "boolean", description: "True only if the push actually succeeded" },
+        deployed: { type: "boolean", description: "True only if the deploy actually succeeded" },
+        url: { type: "string", description: "Live URL, if there is one" },
+        known_gaps: { type: "array", items: { type: "string" }, description: "Anything left undone" }
+      },
+      required: ["id", "agent", "summary"]
+    }
+  },
+  {
     name: "task_close",
     description: "Close a task after the work is merged or abandoned.",
     inputSchema: {
@@ -356,6 +393,93 @@ const TOOLS = [
 
 /* --------------------------------------------------------------- handlers */
 
+/* ------------------------------------------------------- roles and handoff */
+
+/*
+ * Three roles share one queue. A task walks the chain in order:
+ *   worker  builds it        -> task_submit_for_review -> in_review
+ *   verifier checks it       -> task_review approved   -> approved
+ *   deploy  commits + ships  -> task_deploy            -> closed
+ * A rejected review goes back to the worker as changes_requested.
+ * "coder" and "reviewer" are kept as aliases so older instructions still work.
+ */
+const ROLE_ALIASES = {
+  worker: "worker", coder: "worker", build: "worker", builder: "worker", frontend: "worker",
+  verifier: "verifier", reviewer: "verifier", review: "verifier", check: "verifier", qa: "verifier",
+  deploy: "deploy", deployer: "deploy", git: "deploy", release: "deploy", ship: "deploy"
+};
+
+function normalizeRole(value) {
+  const key = String(value || "").trim().toLowerCase();
+  return ROLE_ALIASES[key] || "worker";
+}
+
+function leaseLive(iso) {
+  if (!iso) return false;
+  const at = Date.parse(iso);
+  return Number.isFinite(at) && at > Date.now();
+}
+
+function takeRoleLease(task, field, agent, minutes) {
+  task[field + "_lease_owner"] = agent;
+  task[field + "_lease_expires_at"] = new Date(Date.now() + minutes * 60000).toISOString();
+}
+
+function claimTask(db, task, agent, minutes) {
+  if (task.status === "closed") throw new Error(task.id + " is closed");
+  if (task.status === "approved") throw new Error(task.id + " is approved; the deploy role owns it now");
+  if (task.status === "in_review") throw new Error(task.id + " is waiting for a verifier, not for a worker");
+  if (task.status === "in_progress" && task.lease_owner && task.lease_owner !== agent) {
+    throw new Error(task.id + " is held by " + task.lease_owner + " until " + task.lease_expires_at +
+      "; wait for the lease to run out, or take another task");
+  }
+  const renew = task.status === "in_progress" && task.lease_owner === agent;
+  task.status = "in_progress";
+  task.assignee = agent;
+  task.lease_owner = agent;
+  task.lease_minutes = minutes;
+  task.lease_expires_at = new Date(Date.now() + minutes * 60000).toISOString();
+  task.updated_at = nowIso();
+  logEntry(task, agent, renew ? "lease_renewed" : "claimed",
+    "lease " + minutes + " min, expires " + task.lease_expires_at);
+  return task;
+}
+
+function emptyFor(role) {
+  return {
+    task: null,
+    role,
+    message: "Nothing is waiting for the " + role + " role. Tell the user the queue is empty for you and stop. " +
+      "Do not invent work, and do not pick up a task belonging to another role."
+  };
+}
+
+/* What the agent needs to do next, handed over with the task so it never has to go looking. */
+function nextResult(task, role, agent) {
+  const steps = role === "verifier"
+    ? [
+      "Read the task and every handoff in it (task_get already returned them).",
+      "Check the code, not the summary. A claim the code does not support is a finding.",
+      "Call task_review {id, reviewer: \"" + agent + "\", verdict, summary, findings, unverified}.",
+      "approved hands the task to the deploy role; changes_requested sends it back to the worker.",
+      "Do not edit the code yourself and do not close the task."
+    ]
+    : role === "deploy"
+      ? [
+        "The verifier approved this. Commit and ship exactly what was reviewed; nothing else.",
+        "If the push or the deploy fails, call task_release and report it. Never report success you did not see.",
+        "Finish with task_deploy {id, agent: \"" + agent + "\", summary, commit, branch, pushed, deployed, url}."
+      ]
+      : [
+        "Read the task, then the code around it, before you change anything.",
+        "Keep the change scoped to the task. Call task_heartbeat {id, agent: \"" + agent + "\"} every few minutes.",
+        "Run the build or tests that cover the change and report what they printed.",
+        "Hand off with task_submit_for_review {id, agent: \"" + agent + "\", summary, files_changed, needs_review, how_to_verify, known_gaps}.",
+        "If a review comes back changes_requested, fix the findings and submit again on the same id."
+      ];
+  return { task, role, agent, next: steps, queue_file: QUEUE_FILE };
+}
+
 const HANDLERS = {
   task_create(args) {
     return mutate((db) => {
@@ -368,6 +492,7 @@ const HANDLERS = {
         title: args.title,
         description: args.description || "",
         status: "open",
+        role: normalizeRole(args.role),
         created_by: args.created_by || "coder",
         assignee: assigned,
         assigned_agent: assigned,
@@ -402,11 +527,14 @@ const HANDLERS = {
       tasks: rows.slice(0, limit).map((t) => ({
         id: t.id,
         status: t.status,
+        role: t.role || "worker",
         title: t.title,
         assignee: t.assignee,
         assigned_agent: t.assigned_agent || null,
         fallback_agent: t.fallback_agent || null,
         role_tag: t.role_tag || null,
+        review_lease_owner: t.review_lease_owner || null,
+        deploy_lease_owner: t.deploy_lease_owner || null,
         lease_expires_at: t.lease_expires_at || null,
         updated_at: t.updated_at
       }))
@@ -423,23 +551,88 @@ const HANDLERS = {
       const task = findTask(db, args.id);
       const agent = String(args.agent || "").trim() || "unknown";
       const minutes = leaseMinutes(args.lease_minutes);
-      if (task.status === "closed") throw new Error(task.id + " is closed");
-      if (task.status === "approved") throw new Error(task.id + " is already approved");
-      if (task.status === "in_review") throw new Error(task.id + " is waiting for a reviewer, not for a coder");
-      if (task.status === "in_progress" && task.lease_owner && task.lease_owner !== agent) {
-        throw new Error(task.id + " is held by " + task.lease_owner + " until " + task.lease_expires_at +
-          "; wait for the lease to run out, or take another task");
-      }
-      const renew = task.status === "in_progress" && task.lease_owner === agent;
-      task.status = "in_progress";
-      task.assignee = agent;
-      task.lease_owner = agent;
-      task.lease_minutes = minutes;
-      task.lease_expires_at = new Date(Date.now() + minutes * 60000).toISOString();
-      task.updated_at = nowIso();
-      logEntry(task, agent, renew ? "lease_renewed" : "claimed",
-        "lease " + minutes + " min, expires " + task.lease_expires_at);
+      claimTask(db, task, agent, minutes);
       return { task };
+    });
+  },
+
+  /*
+   * One call for an open tool: "give me the next thing my role should do".
+   * worker  -> the next open / changes_requested task, claimed with a lease
+   * verifier-> the next in_review task, held with a review lease
+   * deploy  -> the next approved task, held with a deploy lease
+   */
+  task_next(args) {
+    const role = normalizeRole(args.role || (args.agent && /review/i.test(args.agent) ? "verifier" : "worker"));
+    const agent = String(args.agent || role).trim() || role;
+    const tool = args.tool ? String(args.tool).trim().toLowerCase() : null;
+    const minutes = leaseMinutes(args.lease_minutes);
+    return mutate((db) => {
+      const oldestFirst = (a, b) => (String(a.created_at || a.updated_at) < String(b.created_at || b.updated_at) ? -1 : 1);
+      const mine = (t) => {
+        const assigned = String(t.assigned_agent || "").trim().toLowerCase();
+        if (!assigned || assigned === "auto" || assigned === "coder") return 1;
+        if (tool && assigned === tool) return 0;
+        if (tool && assigned !== tool) return -1;
+        return 1;
+      };
+
+      if (role === "verifier") {
+        const cand = db.tasks
+          .filter((t) => t.status === "in_review" && !leaseLive(t.review_lease_expires_at))
+          .sort((a, b) => mine(b) - mine(a) || oldestFirst(a, b))[0];
+        if (!cand) return emptyFor("verifier");
+        takeRoleLease(cand, "review", agent, minutes);
+        cand.updated_at = nowIso();
+        logEntry(cand, agent, "review_claimed", "review lease " + minutes + " min");
+        return nextResult(cand, "verifier", agent);
+      }
+
+      if (role === "deploy") {
+        const cand = db.tasks
+          .filter((t) => t.status === "approved" && !leaseLive(t.deploy_lease_expires_at))
+          .sort((a, b) => mine(b) - mine(a) || oldestFirst(a, b))[0];
+        if (!cand) return emptyFor("deploy");
+        takeRoleLease(cand, "deploy", agent, minutes);
+        cand.updated_at = nowIso();
+        logEntry(cand, agent, "deploy_claimed", "deploy lease " + minutes + " min");
+        return nextResult(cand, "deploy", agent);
+      }
+
+      const cand = db.tasks
+        .filter((t) => t.status === "open" || t.status === "changes_requested")
+        .sort((a, b) => mine(b) - mine(a) || oldestFirst(a, b))[0];
+      if (!cand) return emptyFor("worker");
+      claimTask(db, cand, agent, minutes);
+      return nextResult(cand, "worker", agent);
+    });
+  },
+
+  task_deploy(args) {
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      const agent = String(args.agent || "deploy").trim() || "deploy";
+      const record = {
+        at: nowIso(),
+        agent,
+        summary: args.summary || "",
+        commit: args.commit || null,
+        branch: args.branch || null,
+        pushed: Boolean(args.pushed),
+        deployed: Boolean(args.deployed),
+        url: args.url || null,
+        known_gaps: args.known_gaps || []
+      };
+      task.deploys = task.deploys || [];
+      task.deploys.push(record);
+      task.deploy_lease_owner = null;
+      task.deploy_lease_expires_at = null;
+      task.status = "closed";
+      task.updated_at = nowIso();
+      const bits = [record.commit ? "commit " + record.commit : "", record.branch ? "branch " + record.branch : "",
+        record.pushed ? "pushed" : "", record.deployed ? "deployed" : "", record.url || ""].filter(Boolean);
+      logEntry(task, agent, "deployed", bits.length ? bits.join(", ") : record.summary);
+      return { task, deploy: record };
     });
   },
 
@@ -501,6 +694,8 @@ const HANDLERS = {
       task.assignee = null;
       task.lease_owner = null;
       task.lease_expires_at = null;
+      task.review_lease_owner = null;
+      task.review_lease_expires_at = null;
       task.updated_at = nowIso();
       logEntry(task, args.agent, "submitted_for_review", args.summary);
       return { task };
@@ -527,9 +722,12 @@ const HANDLERS = {
       task.assignee = null;
       task.lease_owner = null;
       task.lease_expires_at = null;
+      task.review_lease_owner = null;
+      task.review_lease_expires_at = null;
       task.updated_at = nowIso();
       logEntry(task, args.reviewer, verdict, args.summary);
-      return { task };
+      const nextRole = verdict === "approved" ? "deploy" : "worker";
+      return { task, next_role: nextRole };
     });
   },
 

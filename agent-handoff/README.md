@@ -6,8 +6,42 @@
 `.agent-queue/queue.json`. أي أداة تضيفه بتشوف نفس الطابور، فالـ Coder في أداة يسلّم
 لـ Reviewer في أداة تانية، والتاريخ كله محفوظ في مكان واحد.
 
-الأدوات: `task_create` · `task_list` · `task_get` · `task_claim` · `task_heartbeat` ·
-`task_submit_for_review` · `task_review` · `task_comment` · `task_close`.
+الأدوات: `task_next` · `task_create` · `task_list` · `task_get` · `task_claim` · `task_heartbeat` ·
+`task_submit_for_review` · `task_review` · `task_deploy` · `task_comment` · `task_release` · `task_close`.
+
+## الطريقة الأساسية: الأداة اللي مفتوحة هي اللي تسحب الشغل
+
+مش لازم الـwatcher يشغّل حاجة في الخلفية. أي أداة مفتوحة (VS Code Copilot، OpenCode،
+Freebuff، Codex) بتكلّم السيرفر وتاخد الشغل بنفسها. تلات أدوار على نفس الطابور:
+
+| الدور | بيسحب إيه | بيقفّل بإيه |
+| --- | --- | --- |
+| `worker` | تسكات `open` أو `changes_requested` | `task_submit_for_review` |
+| `verifier` | تسكات `in_review` | `task_review` |
+| `deploy` | تسكات `approved` | `task_deploy` |
+
+كل أداة بتسحب بنداء واحد:
+
+```
+task_next {"role":"worker","agent":"opencode"}
+```
+
+بيرجّع التسكة وهي محجوزة ليها بلِيز، ومعاها الخطوات الجاية بالظبط. لما مفيش شغل بيرجّع
+`task: null`، والأداة بتقول كده وتقف. لما تخلّص، النداء اللي بيقفّل دورها هو التسليم
+اللي الدور اللي بعده بيلاقيه. يعني: opencode يبني، Copilot يراجع، وأداة تالتة تعمل
+الـcommit والـdeploy — وكل واحدة شايفة نفس الطابور.
+
+نص جاهز تنسخه في أي أداة: `PICK-A-TASK.md`.
+
+## فحص سريع إن كل حاجة متوصّلة
+
+```
+node "C:\agent-queue\watcher.mjs" --check
+```
+
+بيقولك: الأداة اللي في الإعدادات بتتلاقي فين، هل `opencode run` شغال، الأعلام اللي
+النسخة اللي عندك بتقبلها، عدد التسكات، والتسكات المتوقفة. ولو في تسكات اتعملها park
+من قبل: `node "C:\agent-queue\watcher.mjs" --unpark`.
 
 ## التركيب: مرة واحدة على الجهاز
 
