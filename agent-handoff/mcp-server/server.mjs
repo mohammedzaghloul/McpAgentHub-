@@ -1,0 +1,760 @@
+#!/usr/bin/env node
+/**
+ * agent-queue — shared task queue between coding agents, exposed over MCP (stdio).
+ * No dependencies. Node 18+.
+ *
+ * The queue file lives in <repo root>/.agent-queue/queue.json so every tool
+ * (VS Code Copilot, Codex CLI, OpenCode, Freebuff) reads and writes the same file.
+ *
+ * Set AGENT_QUEUE_DIR to override the queue directory.
+ */
+import fs from "node:fs";
+import path from "node:path";
+
+const SERVER_NAME = "agent-queue";
+const SERVER_VERSION = "1.0.0";
+const DEFAULT_PROTOCOL = "2025-06-18";
+
+const INSTRUCTIONS = [
+  "Shared task queue for coding agents working in this repository.",
+  "Coder: task_create (or task_claim an existing open task), do the work, then task_submit_for_review with a summary, the files you changed, and exactly what the reviewer must check.",
+  "A claim is a lease: call task_heartbeat every few minutes while you work. If the lease runs out with no heartbeat the task returns to the queue by itself and another agent can take it.",
+  "Reviewer: task_list {status:'in_review'}, task_get the task, then task_review with verdict 'approved' or 'changes_requested'. Every finding names file, line, problem, impact and suggested fix.",
+  "Never approve without calling task_review. Always pass your role name (coder / reviewer) as the actor field."
+].join("\n");
+
+/* ------------------------------------------------------------------ store */
+
+function findRepoRoot(start) {
+  let dir = path.resolve(start);
+  for (let i = 0; i < 60; i += 1) {
+    if (fs.existsSync(path.join(dir, ".git"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return path.resolve(start);
+}
+
+const QUEUE_DIR = process.env.AGENT_QUEUE_DIR
+  ? path.resolve(process.env.AGENT_QUEUE_DIR)
+  : path.join(findRepoRoot(process.cwd()), ".agent-queue");
+const QUEUE_FILE = path.join(QUEUE_DIR, "queue.json");
+const LOCK_FILE = path.join(QUEUE_DIR, "queue.lock");
+
+// Lease length in minutes. Override with AGENT_QUEUE_LEASE_MINUTES, or per call
+// with lease_minutes on task_claim / task_heartbeat.
+const DEFAULT_LEASE_MINUTES = 20;
+
+function leaseMinutes(arg) {
+  const raw = arg !== undefined && arg !== null && arg !== ""
+    ? Number(arg)
+    : Number(process.env.AGENT_QUEUE_LEASE_MINUTES || DEFAULT_LEASE_MINUTES);
+  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_LEASE_MINUTES;
+  return Math.min(Math.max(raw, 0.05), 1440);
+}
+
+function sleep(ms) {
+  const sab = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(sab), 0, 0, ms);
+}
+
+function ensureDir() {
+  fs.mkdirSync(QUEUE_DIR, { recursive: true });
+}
+
+function readDb() {
+  try {
+    const raw = fs.readFileSync(QUEUE_FILE, "utf8");
+    const db = JSON.parse(raw);
+    if (!Array.isArray(db.tasks)) db.tasks = [];
+    return db;
+  } catch (err) {
+    if (err.code === "ENOENT") return { version: 1, tasks: [] };
+    throw new Error("queue file is not valid JSON: " + QUEUE_FILE + " (" + err.message + ")");
+  }
+}
+
+function writeDb(db) {
+  ensureDir();
+  const tmp = QUEUE_FILE + "." + process.pid + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(db, null, 2) + "\n");
+  fs.renameSync(tmp, QUEUE_FILE);
+}
+
+function withLock(fn) {
+  ensureDir();
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    try {
+      const fd = fs.openSync(LOCK_FILE, "wx");
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      try {
+        const st = fs.statSync(LOCK_FILE);
+        if (Date.now() - st.mtimeMs > 10000) fs.unlinkSync(LOCK_FILE);
+      } catch { /* lock vanished, retry */ }
+      if (Date.now() > deadline) throw new Error("timed out waiting for queue lock: " + LOCK_FILE);
+      sleep(30);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.unlinkSync(LOCK_FILE); } catch { /* already gone */ }
+  }
+}
+
+/*
+ * Failover: a claimed task holds a lease. Any tool call first sweeps the queue
+ * and returns tasks whose lease ran out to `open`, so a Coder that quit or
+ * crashed never leaves a task stuck. No daemon is needed: the next agent to
+ * touch the queue triggers the sweep.
+ */
+function sweepExpiredLeases(db) {
+  const now = Date.now();
+  let reclaimed = 0;
+  for (const task of db.tasks) {
+    if (task.status !== "in_progress") continue;
+    const minutes = task.lease_minutes || leaseMinutes(null);
+    const basis = task.lease_expires_at
+      ? Date.parse(task.lease_expires_at)
+      : Date.parse(task.updated_at || task.created_at || new Date().toISOString()) + minutes * 60000;
+    if (!Number.isFinite(basis) || basis > now) continue;
+    const owner = task.lease_owner || task.assignee || "unknown";
+    task.status = "open";
+    task.assignee = null;
+    task.lease_owner = null;
+    task.lease_expires_at = null;
+    task.reclaimed_count = (task.reclaimed_count || 0) + 1;
+    task.updated_at = nowIso();
+    logEntry(task, "system", "lease_expired",
+      "returned to the queue: no heartbeat for " + minutes + " min (was held by " + owner + ")");
+    reclaimed += 1;
+  }
+  return reclaimed;
+}
+
+function loadFresh() {
+  return withLock(() => {
+    const db = readDb();
+    if (sweepExpiredLeases(db) > 0) writeDb(db);
+    return db;
+  });
+}
+
+function mutate(fn) {
+  return withLock(() => {
+    const db = readDb();
+    sweepExpiredLeases(db);
+    const result = fn(db);
+    writeDb(db);
+    return result;
+  });
+}
+
+function nowIso() { return new Date().toISOString(); }
+
+function nextId(db) {
+  let max = 0;
+  for (const t of db.tasks) {
+    const m = /^T-(\d+)$/.exec(t.id || "");
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return "T-" + String(max + 1).padStart(4, "0");
+}
+
+function findTask(db, id) {
+  const wanted = String(id || "").trim().toUpperCase();
+  const t = db.tasks.find((x) => x.id.toUpperCase() === wanted);
+  if (!t) throw new Error("no task with id " + id + " (use task_list to see ids)");
+  return t;
+}
+
+function logEntry(task, actor, action, note) {
+  task.history.push({ at: nowIso(), actor, action, note: note || "" });
+}
+
+/* ------------------------------------------------------------------ tools */
+
+const TOOLS = [
+  {
+    name: "task_create",
+    description: "Create a task in the shared queue. Coder usually creates the task it is about to work on, or the user creates one for a feature.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Short task title" },
+        description: { type: "string", description: "What has to be built or fixed, and the acceptance criteria" },
+        files: { type: "array", items: { type: "string" }, description: "Files or folders the task is expected to touch" },
+        created_by: { type: "string", description: "Who creates it: coder / reviewer / user (default: coder)" },
+        assign_to: { type: "string", description: "Optional assigned tool/agent: opencode, freebuff, antigravity, codex, copilot, devin" },
+        fallback_to: { type: "string", description: "Optional fallback agent if primary hits limit, e.g. opencode" },
+        auto_fallback: { type: "boolean", description: "If true, watcher runs fallback_to automatically when primary cannot execute unattended" },
+        role_tag: { type: "string", description: "Optional specialty label, e.g. Frontend, Design & Planning, Code, Testing" }
+      },
+      required: ["title"]
+    }
+  },
+  {
+    name: "task_list",
+    description: "List tasks. Filter by status: open, in_progress, in_review, changes_requested, approved, closed, or any.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", description: "Status filter, default in_review. Use 'any' for all." },
+        assignee: { type: "string", description: "Only tasks owned by this agent name" },
+        limit: { type: "number", description: "Max rows, default 20" }
+      }
+    }
+  },
+  {
+    name: "task_get",
+    description: "Read one task in full: description, history, handoffs and reviews.",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }
+  },
+  {
+    name: "task_claim",
+    description: "Take an open task and mark it in_progress so another agent does not start it too.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, agent: { type: "string", description: "Who takes it, e.g. coder" } },
+      required: ["id", "agent"]
+    }
+  },
+  {
+    name: "task_heartbeat",
+    description: "Renew the lease on a task you are working on, so it does not return to the queue while you are still active. Call it every few minutes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        agent: { type: "string", description: "The agent that holds the lease" },
+        lease_minutes: { type: "number", description: "Optional lease length from now, default 20 minutes" }
+      },
+      required: ["id", "agent"]
+    }
+  },
+  {
+    name: "task_submit_for_review",
+    description: "Coder hands the finished work to the reviewer. Moves the task to in_review and records what changed and what to check.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        agent: { type: "string", description: "Usually coder" },
+        summary: { type: "string", description: "What was done, in plain language" },
+        files_changed: { type: "array", items: { type: "string" }, description: "Paths of every file created or edited" },
+        needs_review: { type: "array", items: { type: "string" }, description: "Specific questions for the reviewer" },
+        how_to_verify: { type: "array", items: { type: "string" }, description: "Commands or steps that prove the work" },
+        known_gaps: { type: "array", items: { type: "string" }, description: "What is not done or not tested" }
+      },
+      required: ["id", "agent", "summary"]
+    }
+  },
+  {
+    name: "task_review",
+    description: "Reviewer returns the verdict on a task in review: approved, or changes_requested with findings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        reviewer: { type: "string", description: "Usually reviewer" },
+        verdict: { type: "string", enum: ["approved", "changes_requested"], description: "approved or changes_requested" },
+        summary: { type: "string", description: "One short paragraph: what you checked and what you concluded" },
+        findings: {
+          type: "array",
+          description: "One entry per problem found. Empty when approved.",
+          items: {
+            type: "object",
+            properties: {
+              file: { type: "string" },
+              line: { type: "string" },
+              severity: { type: "string", description: "blocker / major / minor" },
+              problem: { type: "string" },
+              impact: { type: "string" },
+              fix: { type: "string" }
+            },
+            required: ["problem"]
+          }
+        },
+        unverified: { type: "array", items: { type: "string" }, description: "What you could not check" }
+      },
+      required: ["id", "reviewer", "verdict", "summary"]
+    }
+  },
+  {
+    name: "task_comment",
+    description: "Add a note to a task without changing its status.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, author: { type: "string" }, text: { type: "string" } },
+      required: ["id", "author", "text"]
+    }
+  },
+  {
+    name: "task_close",
+    description: "Close a task after the work is merged or abandoned.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, agent: { type: "string" }, note: { type: "string" } },
+      required: ["id", "agent"]
+    }
+  },
+  {
+    name: "task_release",
+    description: "Give a claimed task back to the queue without finishing it, so another run (or agent) can pick it up immediately instead of waiting for the lease to expire.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        agent: { type: "string", description: "The agent that holds the lease" },
+        note: { type: "string", description: "Why it goes back" }
+      },
+      required: ["id", "agent"]
+    }
+  },
+  {
+    name: "task_reassign",
+    description: "Assign or switch a task to a specific agent/tool (e.g. freebuff -> opencode fallback).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        assign_to: { type: "string", description: "Target agent id (or empty for automatic)" },
+        fallback_to: { type: "string", description: "Optional fallback agent id" },
+        auto_fallback: { type: "boolean", description: "Whether watcher should automatically run fallback_to" },
+        role_tag: { type: "string", description: "Optional specialty label" },
+        actor: { type: "string", description: "Who reassigned it (default: user)" },
+        note: { type: "string", description: "Optional reason" }
+      },
+      required: ["id"]
+    }
+  },
+  {
+    name: "task_delete",
+    description: "Remove a task permanently from the queue.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" } },
+      required: ["id"]
+    }
+  },
+  {
+    name: "task_reopen",
+    description: "Return a closed or approved task back to open so it can be worked on again.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, agent: { type: "string" }, note: { type: "string" } },
+      required: ["id"]
+    }
+  }
+];
+
+/* --------------------------------------------------------------- handlers */
+
+const HANDLERS = {
+  task_create(args) {
+    return mutate((db) => {
+      const id = nextId(db);
+      const assigned = args.assign_to ? String(args.assign_to).trim() : null;
+      const fallback = args.fallback_to ? String(args.fallback_to).trim() : null;
+      const roleTag = args.role_tag ? String(args.role_tag).trim() : null;
+      const task = {
+        id,
+        title: args.title,
+        description: args.description || "",
+        status: "open",
+        created_by: args.created_by || "coder",
+        assignee: assigned,
+        assigned_agent: assigned,
+        fallback_agent: fallback,
+        auto_fallback: Boolean(args.auto_fallback),
+        role_tag: roleTag,
+        files: args.files || [],
+        created_at: nowIso(),
+        updated_at: nowIso(),
+        history: [],
+        handoffs: [],
+        reviews: []
+      };
+      const meta = [assigned ? "→ " + assigned : "", roleTag ? "[" + roleTag + "]" : ""].filter(Boolean).join(" ");
+      logEntry(task, task.created_by, "created", meta ? task.title + " (" + meta + ")" : task.title);
+      db.tasks.push(task);
+      return { task };
+    });
+  },
+
+  task_list(args) {
+    const db = loadFresh();
+    const status = (args.status || "in_review").toLowerCase();
+    const limit = Number(args.limit || 20);
+    let rows = db.tasks.slice();
+    if (status !== "any" && status !== "all") rows = rows.filter((t) => t.status === status);
+    if (args.assignee) rows = rows.filter((t) => (t.assigned_agent || t.assignee || "") === args.assignee);
+    rows.sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
+    return {
+      count: rows.length,
+      queue_file: QUEUE_FILE,
+      tasks: rows.slice(0, limit).map((t) => ({
+        id: t.id,
+        status: t.status,
+        title: t.title,
+        assignee: t.assignee,
+        assigned_agent: t.assigned_agent || null,
+        fallback_agent: t.fallback_agent || null,
+        role_tag: t.role_tag || null,
+        lease_expires_at: t.lease_expires_at || null,
+        updated_at: t.updated_at
+      }))
+    };
+  },
+
+  task_get(args) {
+    const db = loadFresh();
+    return { task: findTask(db, args.id), queue_file: QUEUE_FILE };
+  },
+
+  task_claim(args) {
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      const agent = String(args.agent || "").trim() || "unknown";
+      const minutes = leaseMinutes(args.lease_minutes);
+      if (task.status === "closed") throw new Error(task.id + " is closed");
+      if (task.status === "approved") throw new Error(task.id + " is already approved");
+      if (task.status === "in_review") throw new Error(task.id + " is waiting for a reviewer, not for a coder");
+      if (task.status === "in_progress" && task.lease_owner && task.lease_owner !== agent) {
+        throw new Error(task.id + " is held by " + task.lease_owner + " until " + task.lease_expires_at +
+          "; wait for the lease to run out, or take another task");
+      }
+      const renew = task.status === "in_progress" && task.lease_owner === agent;
+      task.status = "in_progress";
+      task.assignee = agent;
+      task.lease_owner = agent;
+      task.lease_minutes = minutes;
+      task.lease_expires_at = new Date(Date.now() + minutes * 60000).toISOString();
+      task.updated_at = nowIso();
+      logEntry(task, agent, renew ? "lease_renewed" : "claimed",
+        "lease " + minutes + " min, expires " + task.lease_expires_at);
+      return { task };
+    });
+  },
+
+  task_heartbeat(args) {
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      const agent = String(args.agent || "").trim();
+      const minutes = leaseMinutes(args.lease_minutes);
+      if (task.status !== "in_progress") {
+        throw new Error(task.id + " is " + task.status + ", not in_progress. If the lease ran out, call task_claim again.");
+      }
+      if (task.lease_owner && agent && agent !== "user" && agent !== "system" && task.lease_owner !== agent) {
+        throw new Error(task.id + " is held by " + task.lease_owner + ", not " + agent);
+      }
+      task.lease_owner = agent || task.lease_owner || "unknown";
+      task.lease_minutes = minutes;
+      task.lease_expires_at = new Date(Date.now() + minutes * 60000).toISOString();
+      task.updated_at = nowIso();
+      logEntry(task, task.lease_owner, "heartbeat", "lease extended to " + task.lease_expires_at);
+      return { task };
+    });
+  },
+
+  task_release(args) {
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      const agent = String(args.agent || "").trim();
+      if (task.status !== "in_progress") {
+        throw new Error(task.id + " is " + task.status + ", not in_progress; nothing to release");
+      }
+      if (task.lease_owner && agent && agent !== "user" && agent !== "system" && task.lease_owner !== agent) {
+        throw new Error(task.id + " is held by " + task.lease_owner + ", not " + agent);
+      }
+      task.status = "open";
+      task.assignee = null;
+      task.lease_owner = null;
+      task.lease_expires_at = null;
+      task.updated_at = nowIso();
+      logEntry(task, agent || "system", "released", args.note || "returned to the queue");
+      return { task };
+    });
+  },
+
+  task_submit_for_review(args) {
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      const handoff = {
+        at: nowIso(),
+        from: args.agent,
+        to: "reviewer",
+        summary: args.summary,
+        files_changed: args.files_changed || [],
+        needs_review: args.needs_review || [],
+        how_to_verify: args.how_to_verify || [],
+        known_gaps: args.known_gaps || []
+      };
+      task.handoffs.push(handoff);
+      task.status = "in_review";
+      task.assignee = null;
+      task.lease_owner = null;
+      task.lease_expires_at = null;
+      task.updated_at = nowIso();
+      logEntry(task, args.agent, "submitted_for_review", args.summary);
+      return { task };
+    });
+  },
+
+  task_review(args) {
+    const verdict = String(args.verdict || "").toLowerCase();
+    if (verdict !== "approved" && verdict !== "changes_requested") {
+      throw new Error("verdict must be 'approved' or 'changes_requested'");
+    }
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      const review = {
+        at: nowIso(),
+        reviewer: args.reviewer,
+        verdict,
+        summary: args.summary,
+        findings: args.findings || [],
+        unverified: args.unverified || []
+      };
+      task.reviews.push(review);
+      task.status = verdict === "approved" ? "approved" : "changes_requested";
+      task.assignee = null;
+      task.lease_owner = null;
+      task.lease_expires_at = null;
+      task.updated_at = nowIso();
+      logEntry(task, args.reviewer, verdict, args.summary);
+      return { task };
+    });
+  },
+
+  task_comment(args) {
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      task.updated_at = nowIso();
+      logEntry(task, args.author, "comment", args.text);
+      return { task };
+    });
+  },
+
+  task_close(args) {
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      task.status = "closed";
+      task.assignee = null;
+      task.lease_owner = null;
+      task.lease_expires_at = null;
+      task.updated_at = nowIso();
+      logEntry(task, args.agent, "closed", args.note || "");
+      return { task };
+    });
+  },
+
+  task_reassign(args) {
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      if (args.assign_to !== undefined) {
+        const next = args.assign_to ? String(args.assign_to).trim() : null;
+        task.assigned_agent = next;
+        task.assignee = next;
+      }
+      if (args.fallback_to !== undefined) {
+        task.fallback_agent = args.fallback_to ? String(args.fallback_to).trim() : null;
+      }
+      if (args.auto_fallback !== undefined) {
+        task.auto_fallback = Boolean(args.auto_fallback);
+      }
+      if (args.role_tag !== undefined) {
+        task.role_tag = args.role_tag ? String(args.role_tag).trim() : null;
+      }
+      task.updated_at = nowIso();
+      logEntry(task, args.actor || "user", "reassigned",
+        args.note || ("→ " + (task.assigned_agent || "auto")));
+      return { task };
+    });
+  },
+
+  task_delete(args) {
+    return mutate((db) => {
+      const wanted = String(args.id || "").trim().toUpperCase();
+      const idx = db.tasks.findIndex((x) => x.id.toUpperCase() === wanted);
+      if (idx === -1) throw new Error("no task with id " + args.id);
+      const [removed] = db.tasks.splice(idx, 1);
+      return { deleted: removed.id };
+    });
+  },
+
+  task_reopen(args) {
+    return mutate((db) => {
+      const task = findTask(db, args.id);
+      task.status = "open";
+      task.assignee = task.assigned_agent || null;
+      task.lease_owner = null;
+      task.lease_expires_at = null;
+      task.updated_at = nowIso();
+      logEntry(task, args.agent || "user", "reopened", args.note || "returned to open");
+      return { task };
+    });
+  }
+};
+
+function callTool(name, args) {
+  const handler = HANDLERS[name];
+  if (!handler) throw new Error("unknown tool: " + name);
+  const result = handler(args || {});
+  const text = render(name, result);
+  return { content: [{ type: "text", text }], structuredContent: result, isError: false };
+}
+
+function render(name, result) {
+  if (result && result.task) {
+    const t = result.task;
+    const lines = ["# " + t.id + " [" + t.status + "] " + t.title];
+    if (t.description) lines.push(t.description);
+    if (t.assignee) lines.push("assignee: " + t.assignee);
+    if (t.lease_expires_at) lines.push("lease until: " + t.lease_expires_at + " (heartbeat to extend)");
+    if (t.reclaimed_count) lines.push("returned to the queue " + t.reclaimed_count + " time(s) after a lost lease");
+    if (t.handoffs.length) {
+      const h = t.handoffs[t.handoffs.length - 1];
+      lines.push("last handoff by " + h.from + ": " + h.summary);
+      if (h.needs_review.length) lines.push("needs review: " + h.needs_review.join("; "));
+    }
+    if (t.reviews.length) {
+      const r = t.reviews[t.reviews.length - 1];
+      lines.push("last review (" + r.verdict + "): " + r.summary);
+    }
+    return lines.join("\n") + "\n\n" + JSON.stringify(result, null, 2);
+  }
+  return JSON.stringify(result, null, 2);
+}
+
+/* ------------------------------------------------------------------- MCP */
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+function reply(id, result) {
+  send({ jsonrpc: "2.0", id, result });
+}
+
+function replyError(id, code, message) {
+  send({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+function handle(message) {
+  const { id, method, params } = message;
+  const isRequest = id !== undefined && id !== null;
+
+  if (!method) {
+    if (isRequest) replyError(id, -32600, "invalid request");
+    return;
+  }
+
+  if (method === "initialize") {
+    const requested = params && params.protocolVersion;
+    reply(id, {
+      protocolVersion: requested || DEFAULT_PROTOCOL,
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+      instructions: INSTRUCTIONS
+    });
+    return;
+  }
+
+  if (method === "notifications/initialized" || method === "initialized") return;
+
+  if (method === "ping") { if (isRequest) reply(id, {}); return; }
+
+  if (method === "tools/list") {
+    if (isRequest) reply(id, { tools: TOOLS });
+    return;
+  }
+
+  if (method === "tools/call") {
+    const name = params && params.name;
+    const args = (params && params.arguments) || {};
+    try {
+      const result = callTool(name, args);
+      if (isRequest) reply(id, result);
+    } catch (err) {
+      if (isRequest) {
+        reply(id, { content: [{ type: "text", text: String(err.message || err) }], isError: true });
+      }
+    }
+    return;
+  }
+
+  if (method === "resources/list") { if (isRequest) reply(id, { resources: [] }); return; }
+  if (method === "resources/templates/list") { if (isRequest) reply(id, { resourceTemplates: [] }); return; }
+  if (method === "prompts/list") { if (isRequest) reply(id, { prompts: [] }); return; }
+  if (method === "logging/setLevel") { if (isRequest) reply(id, {}); return; }
+
+  if (isRequest) replyError(id, -32601, "method not found: " + method);
+}
+
+/* --------------------------------------------------------------- CLI mode */
+
+function cli(argv) {
+  const cmd = argv[0];
+  if (cmd === "list") {
+    console.log(render("task_list", HANDLERS.task_list({ status: argv[1] || "any", limit: 50 })));
+    return;
+  }
+  if (cmd === "show") {
+    console.log(render("task_get", HANDLERS.task_get({ id: argv[1] })));
+    return;
+  }
+  if (cmd === "call") {
+    const name = argv[1];
+    const raw = argv[2];
+    const args = !raw
+      ? {}
+      : raw.startsWith("@")
+        ? JSON.parse(fs.readFileSync(path.resolve(raw.slice(1)), "utf8"))
+        : JSON.parse(raw);
+    if (!HANDLERS[name]) throw new Error("unknown tool: " + name);
+    console.log(render(name, HANDLERS[name](args)));
+    return;
+  }
+  if (cmd === "where") {
+    console.log(QUEUE_FILE);
+    return;
+  }
+  console.error("usage: node server.mjs list [status] | show <id> | call <tool> '<json>' | call <tool> @file.json | where");
+  process.exitCode = 2;
+}
+
+if (process.argv[2] && process.argv[2] !== "--stdio") {
+  cli(process.argv.slice(2));
+} else {
+  let buffer = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    let idx;
+    while ((idx = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (!line) continue;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      try {
+        handle(message);
+      } catch (err) {
+        process.stderr.write("agent-queue error: " + (err && err.stack ? err.stack : err) + "\n");
+      }
+    }
+  });
+  process.stdin.on("end", () => process.exit(0));
+  process.stderr.write("agent-queue ready; queue file: " + QUEUE_FILE + "\n");
+}

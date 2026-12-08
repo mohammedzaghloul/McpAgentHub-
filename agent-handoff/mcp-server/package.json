@@ -1,0 +1,9 @@
+{
+  "name": "agent-queue-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared task queue between coding agents, exposed over MCP (stdio). No dependencies.",
+  "bin": { "agent-queue": "./server.mjs" },
+  "engines": { "node": ">=18" }
+}

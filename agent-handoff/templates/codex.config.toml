@@ -1,0 +1,7 @@
+# Codex CLI: project-scoped config (trusted projects only).
+# Global alternative: the same table in ~/.codex/config.toml
+
+[mcp_servers.agent_queue]
+command = "node"
+args = ["__SERVER_PATH__"]
+startup_timeout_sec = 20

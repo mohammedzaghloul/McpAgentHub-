@@ -1,0 +1,15 @@
+{
+  "review": {
+    "command": "codex",
+    "args": ["exec", "--sandbox", "workspace-write", "{prompt}"]
+  },
+  "coder": {
+    "command": "codex",
+    "args": ["exec", "--sandbox", "workspace-write", "{prompt}"]
+  },
+  "queueCli": "mcp-server/server.mjs",
+  "timeoutSec": 900,
+  "maxAttempts": 3,
+  "pollMs": 2000,
+  "cooldownSec": 5
+}

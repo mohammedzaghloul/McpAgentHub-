@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agent-queue": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["__SERVER_PATH__"]
+    }
+  }
+}

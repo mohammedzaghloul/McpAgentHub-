@@ -1,0 +1,13 @@
+{
+	"mcpServers": {
+		"GitHub": {
+			"url": "https://api.githubcopilot.com/mcp/",
+			"type": "http"
+		},
+		"agent-queue": {
+			"type": "stdio",
+			"command": "node",
+			"args": ["C:\\agent-queue\\server.mjs"]
+		}
+	}
+}

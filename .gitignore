@@ -1,0 +1,9 @@
+bin/
+obj/
+*.user
+.vs/
+.agent-queue/
+watcher.config.json
+project.txt
+*.bak
+node_modules/

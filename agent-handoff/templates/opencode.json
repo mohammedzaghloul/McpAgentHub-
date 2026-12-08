@@ -1,0 +1,10 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "agent-queue": {
+      "type": "local",
+      "command": ["node", "__SERVER_PATH__"],
+      "enabled": true
+    }
+  }
+}

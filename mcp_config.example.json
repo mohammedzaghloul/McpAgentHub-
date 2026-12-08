@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-hub": {
+      "command": "dotnet",
+      "args": [
+        "C:\\Users\\Mohamed\\McpAgentHub\\bin\\Release\\net8.0-windows\\McpAgentHub.dll"
+      ]
+    }
+  }
+}
