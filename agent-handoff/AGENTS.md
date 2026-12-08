@@ -11,12 +11,37 @@ sees the same history.
 
 `open` -> `in_progress` -> `in_review` -> `approved` | `changes_requested` -> `closed`
 
-- `open`: created, nobody has started it.
-- `in_progress`: a Coder claimed it and holds a lease on it.
-- `in_review`: the Coder submitted a handoff; it waits for the Reviewer.
-- `changes_requested`: the Reviewer found blockers; it goes back to the Coder.
-- `approved`: the Reviewer accepted the work.
-- `closed`: merged or abandoned.
+- `open`: created, nobody has started it. The worker role takes it.
+- `in_progress`: a worker claimed it and holds a lease on it.
+- `in_review`: the worker submitted a handoff; the verifier role takes it.
+- `changes_requested`: the verifier found blockers; it goes back to the worker.
+- `approved`: the verifier accepted the work; the deploy role takes it.
+- `closed`: deployed, merged or abandoned.
+
+## Roles and the pull loop
+
+Three roles share the queue, and each one pulls work with one call. A task walks the
+chain in order, and the handoff at the end of each step is what tells the next tool the
+previous one finished.
+
+| role | `task_next` returns | finish with |
+| --- | --- | --- |
+| `worker` | the next `open` or `changes_requested` task, leased to you | `task_submit_for_review` |
+| `verifier` | the next `in_review` task, held with a review lease | `task_review` |
+| `deploy` | the next `approved` task, held with a deploy lease | `task_deploy` |
+
+`task_next` takes `{role, agent, tool}`. `agent` is the name of the tool doing the work
+(`opencode`, `copilot`, `freebuff`, `codex`); `tool` is optional and prefers tasks
+assigned to it. When nothing is waiting it returns `task: null` with a message saying so,
+and the agent must stop instead of inventing work.
+
+Two leases protect the same task from two tools at once: the worker lease (`task_claim`,
+renewed with `task_heartbeat`) and the review/deploy lease (`task_next` sets it). A lease
+that expires puts the task back in front of the next agent that looks.
+
+`task_deploy` takes `{id, agent, summary, commit, branch, pushed, deployed, url, known_gaps}`
+and closes the task. `pushed` and `deployed` are facts about what actually happened, not
+intentions.
 
 ## Handoff fields (`task_submit_for_review`)
 

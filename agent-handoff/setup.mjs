@@ -102,7 +102,9 @@ function installGlobal() {
     ["start.bat", "start.bat"],
     ["install.bat", "install.bat"],
     ["watcher.config.example.json", "watcher.config.example.json"],
-    ["instructions/queue.instructions.md", "instructions/queue.instructions.md"]
+    ["instructions/queue.instructions.md", "instructions/queue.instructions.md"],
+    ["PICK-A-TASK.md", "PICK-A-TASK.md"],
+    ["AGENTS.md", "AGENTS.md"]
   ];
   for (const [from, to] of copies) copyFile(path.join(HERE, from), path.join(home, to));
 
@@ -252,7 +254,91 @@ function installGlobal() {
     }
   }
 
-  console.log("Freebuff: web app, nothing to register on this machine");
+  // Freebuff / Codebuff — one global file, read by every project on this machine.
+  const freebuff = tools.find((t) => t.id === "freebuff");
+  if (freebuff && freebuff.installed) {
+    const agentsMcpFile = path.join(os.homedir(), ".agents", "mcp.json");
+    fs.mkdirSync(path.dirname(agentsMcpFile), { recursive: true });
+    if (fs.existsSync(agentsMcpFile)) backup(agentsMcpFile);
+    const freebuffMcp = readJson(agentsMcpFile, {});
+    freebuffMcp.mcpServers = freebuffMcp.mcpServers && typeof freebuffMcp.mcpServers === "object" ? freebuffMcp.mcpServers : {};
+    freebuffMcp.mcpServers["agent-queue"] = { command: "node", args: [posix(serverPath)] };
+    fs.writeFileSync(agentsMcpFile, JSON.stringify(freebuffMcp, null, 2) + "\n");
+    registered.push("Freebuff: " + agentsMcpFile);
+  } else {
+    console.log("  skip Freebuff: not installed on this machine");
+  }
+
+  // Zed — context_servers inside settings.json. Zed settings are JSONC and often carry
+  // comments, so a file we cannot parse as plain JSON gets the block inserted after its
+  // opening brace instead of being rewritten without the user's comments.
+  const zed = tools.find((t) => t.id === "zed");
+  const zedDir = process.env.APPDATA
+    ? path.join(process.env.APPDATA, "Zed")
+    : path.join(os.homedir(), ".config", "zed");
+  const zedFile = path.join(zedDir, "settings.json");
+  if (zed && zed.installed) {
+    const zedEntry = { command: "node", args: [posix(serverPath)], env: {} };
+    fs.mkdirSync(zedDir, { recursive: true });
+    if (!fs.existsSync(zedFile)) {
+      fs.writeFileSync(zedFile, JSON.stringify({ context_servers: { "agent-queue": zedEntry } }, null, 2) + "\n");
+      registered.push("Zed: " + zedFile);
+    } else {
+      backup(zedFile);
+      const raw = fs.readFileSync(zedFile, "utf8");
+      let plain = null;
+      try { plain = JSON.parse(raw); } catch { plain = null; }
+      if (plain && typeof plain === "object") {
+        plain.context_servers = plain.context_servers && typeof plain.context_servers === "object" ? plain.context_servers : {};
+        plain.context_servers["agent-queue"] = zedEntry;
+        fs.writeFileSync(zedFile, JSON.stringify(plain, null, 2) + "\n");
+        registered.push("Zed: " + zedFile);
+      } else if (/"context_servers"/.test(raw)) {
+        console.log("  Zed settings.json has comments and already sets context_servers; left it alone.");
+        console.log("  Add by hand inside context_servers: \"agent-queue\": { \"command\": \"node\", \"args\": [\"" + posix(serverPath) + "\"] }");
+      } else {
+        const brace = raw.indexOf("{");
+        const inserted = brace === -1
+          ? JSON.stringify({ context_servers: { "agent-queue": zedEntry } }, null, 2) + "\n"
+          : raw.slice(0, brace + 1) + "\n  \"context_servers\": " +
+            JSON.stringify({ "agent-queue": zedEntry }, null, 2).split("\n").join("\n  ") + "," + raw.slice(brace + 1);
+        fs.writeFileSync(zedFile, inserted);
+        registered.push("Zed: " + zedFile + " (comments kept)");
+      }
+    }
+  } else {
+    console.log("  skip Zed: not installed on this machine");
+  }
+
+  // A rules file for the editors that read one, so an open agent pulls from the queue
+  // before it starts anything. The same text is already in the server's own instructions;
+  // this is the copy that survives a client that ignores them.
+  const QUEUE_RULE = [
+    "# Shared task queue",
+    "",
+    "This machine has a shared task queue behind the MCP server `agent-queue`; its tools start with `task_`.",
+    "Before starting work, call `task_next` with your role and your tool name:",
+    "",
+    "- `task_next {\"role\":\"worker\"}` takes the next task to build.",
+    "- `task_next {\"role\":\"verifier\"}` takes the next task to check.",
+    "- `task_next {\"role\":\"deploy\"}` takes the next approved task to commit and ship.",
+    "",
+    "If it returns `task: null` the queue is empty for you: say so and stop, do not invent work.",
+    "Finish with `task_submit_for_review`, `task_review` or `task_deploy`, depending on your role."
+  ].join("\n");
+  const ruleFiles = [];
+  if (agy && agy.installed) ruleFiles.push(path.join(os.homedir(), ".gemini", "config", "AGENTS.md"));
+  if (zed && zed.installed) ruleFiles.push(path.join(zedDir, "AGENTS.md"));
+  for (const ruleFile of ruleFiles) {
+    let body = "";
+    try { body = fs.readFileSync(ruleFile, "utf8"); } catch { body = ""; }
+    if (body.includes("agent-queue")) continue;
+    fs.mkdirSync(path.dirname(ruleFile), { recursive: true });
+    if (body) backup(ruleFile);
+    fs.writeFileSync(ruleFile, (body ? body.replace(/\s*$/, "\n\n") : "") + QUEUE_RULE + "\n");
+    registered.push("rules: " + ruleFile);
+  }
+
   console.log("");
   console.log("pack copied to:   " + home);
   console.log("MCP server:       " + posix(serverPath));

@@ -9,16 +9,21 @@ applyTo: "**"
 Every project uses the same task queue, provided by the MCP server `agent-queue`
 (tools start with `task_`). Do not hand work off in chat text only.
 
-Every code change:
-1. `task_create` first, unless `task_list` already shows a task for it.
-2. `task_claim` it with `agent: "coder"` before you edit a file.
-3. `task_heartbeat` every few minutes while you work.
-4. `task_submit_for_review` when done, with all five fields: `summary`, `files_changed`, `needs_review`, `how_to_verify`, `known_gaps`.
+Three roles share the queue, and each one pulls with one call:
 
-Every review request:
-1. `task_list` with status `in_review`.
-2. `task_get` for the handoff.
-3. `task_review` with `verdict`, `summary`, `findings`, `unverified`.
+| role | pulls | finishes with |
+| --- | --- | --- |
+| worker | `open` / `changes_requested` | `task_submit_for_review` |
+| verifier | `in_review` | `task_review` |
+| deploy | `approved` | `task_deploy` |
 
-Rules: never set a status by hand, never approve your own work, and say what you
-could not verify instead of leaving it out.
+Pulling work:
+1. `task_next` with your role and your tool name, e.g. `{"role":"worker","agent":"copilot"}`.
+   It returns the task already leased to you, plus the next steps.
+2. `task: null` means nothing is waiting for your role. Say so and stop. Never invent work.
+3. `task_heartbeat` every few minutes while you work, so the lease does not expire.
+4. Do the work, then call the tool for your role. That call is the handoff: it is how the
+   next tool learns you finished.
+
+Do not set a status by hand, do not review your own work, and do not deploy anything the
+verifier did not approve. Field formats: `AGENTS.md` in the project.
